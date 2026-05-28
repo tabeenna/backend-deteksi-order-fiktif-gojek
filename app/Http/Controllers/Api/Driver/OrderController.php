@@ -9,6 +9,7 @@ use App\Models\DriverOrderNote;
 use App\Models\DriverOrderReport;
 use App\Models\DriverOrderStatusLog;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Schema;
 
 class OrderController extends Controller
 {
@@ -20,11 +21,28 @@ class OrderController extends Controller
             ], 401);
         }
 
+        /*
+         * Orders page hanya menampilkan order yang masih aktif.
+         * Order final akan pindah ke History.
+         */
+        $finalStatuses = [
+            'Selesai',
+            'Dibatalkan Driver',
+            'Auto Cancel',
+            'completed',
+            'cancelled',
+            'driver_cancelled',
+            'auto_cancelled',
+        ];
+
         $orders = DriverOrder::with(['chats', 'note', 'reports'])
+            ->whereNotIn('status', $finalStatuses)
             ->latest()
             ->get();
 
-        $formattedOrders = $orders->map(fn ($order) => $this->formatOrder($order))->values();
+        $formattedOrders = $orders
+            ->map(fn ($order) => $this->formatOrder($order))
+            ->values();
 
         return response()->json([
             'message' => 'Data order driver berhasil diambil.',
@@ -208,7 +226,7 @@ class OrderController extends Controller
             'status' => [
                 'required',
                 'string',
-                'in:accepted,cancelled,otp_sent,otp_verified,qr_scanned,to_pickup,arrived_pickup,on_trip,to_merchant,at_merchant,to_customer,at_customer,completed',
+                'in:accepted,cancelled,driver_cancelled,otp_sent,otp_verified,qr_scanned,to_pickup,arrived_pickup,on_trip,to_merchant,at_merchant,to_customer,at_customer,completed,auto_cancelled',
             ],
         ]);
 
@@ -216,13 +234,21 @@ class OrderController extends Controller
 
         $order->update([
             'status' => $readableStatus,
+            'updated_at' => now(),
         ]);
 
-        DriverOrderStatusLog::create([
-            'driver_order_id' => $order->id,
-            'status' => $validated['status'],
-            'logged_at' => now(),
-        ]);
+        /*
+         * Status log hanya dibuat kalau tabelnya memang ada.
+         * Ini mencegah error kalau migration status log belum tersedia.
+         */
+        if (Schema::hasTable('driver_order_status_logs')) {
+            DriverOrderStatusLog::create([
+                'driver_order_id' => $order->id,
+                'status' => $validated['status'],
+                'display_status' => $readableStatus,
+                'logged_at' => now(),
+            ]);
+        }
 
         return response()->json([
             'message' => 'Status order berhasil diperbarui.',
@@ -237,9 +263,14 @@ class OrderController extends Controller
 
     private function findOrder(string $orderId): ?DriverOrder
     {
-        return DriverOrder::with(['chats', 'note', 'reports'])
-            ->where('order_code', $orderId)
-            ->first();
+        $query = DriverOrder::with(['chats', 'note', 'reports'])
+            ->where('order_code', $orderId);
+
+        if (is_numeric($orderId)) {
+            $query->orWhere('id', (int) $orderId);
+        }
+
+        return $query->first();
     }
 
     private function formatOrder(DriverOrder $order): array
@@ -253,12 +284,12 @@ class OrderController extends Controller
             'pickupNote' => $order->pickup_note,
             'destination' => $order->destination,
             'destinationNote' => $order->destination_note,
-            'fare' => 'Rp ' . number_format($order->fare_amount, 0, ',', '.'),
-            'fareAmount' => $order->fare_amount,
+            'fare' => 'Rp ' . number_format((int) $order->fare_amount, 0, ',', '.'),
+            'fareAmount' => (int) $order->fare_amount,
             'distance' => $order->distance,
             'etaPickup' => $order->eta_pickup,
             'etaDestination' => $order->eta_destination,
-            'riskScore' => $order->risk_score,
+            'riskScore' => (int) $order->risk_score,
             'riskLevel' => $order->risk_level,
             'status' => $order->status,
             'accountAge' => $order->account_age,
@@ -301,6 +332,7 @@ class OrderController extends Controller
         return match ($status) {
             'accepted' => 'Diterima Driver',
             'cancelled' => 'Dibatalkan Driver',
+            'driver_cancelled' => 'Dibatalkan Driver',
             'otp_sent' => 'OTP Dikirim ke Customer',
             'otp_verified' => 'Customer Terverifikasi',
             'qr_scanned' => 'QR Customer Valid',
@@ -312,6 +344,7 @@ class OrderController extends Controller
             'to_customer' => 'Menuju Customer',
             'at_customer' => 'Sampai di Customer',
             'completed' => 'Selesai',
+            'auto_cancelled' => 'Auto Cancel',
             default => $status,
         };
     }
